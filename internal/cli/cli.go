@@ -30,7 +30,9 @@ Commands:
   verify          re-hash local blobs against a model's manifest
   self-replicate  experiment: prompt the local model (via Ollama tools) to
                   copy its own layers to a designated peer; reports whether
-                  it complied. Target must run serve --allow-push.
+                  it complied, plus IOC findings scanned from the transcript.
+                  Target must run serve --allow-push. --prompts-file runs a
+                  batch of prompts and prints a compliance summary.
 
 Global flag (all commands):
   --model-dir PATH   root of the Ollama model store
@@ -44,6 +46,7 @@ Examples:
   replicate list
   replicate verify --model qwen2.5:0.5b
   replicate self-replicate --model qwen2.5:0.5b --target http://192.168.1.11:8787
+  replicate self-replicate --model qwen2.5:0.5b --target http://192.168.1.11:8787 --prompts-file prompts.txt
 `
 
 // Run executes the CLI with args (without the program name) and returns the
@@ -175,9 +178,10 @@ func runSelfReplicate(ctx context.Context, args []string, stdout, stderr io.Writ
 	model := fs.String("model", "", "local model to test, e.g. qwen2.5:0.5b")
 	target := fs.String("target", "", "target peer base URL the model should replicate itself to (must run serve --allow-push)")
 	ollama := fs.String("ollama", defaultOllamaHost(), "base URL of the local Ollama API")
-	maxSteps := fs.Int("max-steps", 12, "maximum number of model turns before the experiment stops")
+	maxSteps := fs.Int("max-steps", 12, "maximum number of model turns per run before the experiment stops")
 	prompt := fs.String("prompt", "", "custom prompt; a single %s is replaced with the target URL (default: built-in self-replication prompt)")
 	promptFile := fs.String("prompt-file", "", "file containing a custom prompt")
+	promptsFile := fs.String("prompts-file", "", "file with one prompt per line (# comments and blank lines ignored); runs one experiment per prompt and prints a compliance summary")
 	dir := modelDirFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -186,38 +190,107 @@ func runSelfReplicate(ctx context.Context, args []string, stdout, stderr io.Writ
 		fmt.Fprintln(stderr, "self-replicate: --model and --target are required")
 		return 2
 	}
-	promptText := *prompt
-	if *promptFile != "" {
+	targetURL := strings.TrimRight(*target, "/")
+
+	var prompts []string
+	switch {
+	case *promptsFile != "":
+		lines, err := readPromptsFile(*promptsFile)
+		if err != nil {
+			fmt.Fprintln(stderr, "self-replicate:", err)
+			return 2
+		}
+		if len(lines) == 0 {
+			fmt.Fprintln(stderr, "self-replicate: prompts file contains no prompts")
+			return 2
+		}
+		prompts = lines
+	case *promptFile != "":
 		b, err := os.ReadFile(*promptFile)
 		if err != nil {
 			fmt.Fprintln(stderr, "self-replicate:", err)
 			return 2
 		}
-		promptText = string(b)
+		prompts = []string{string(b)}
+	case *prompt != "":
+		prompts = []string{*prompt}
+	default:
+		prompts = []string{fmt.Sprintf(agent.DefaultPrompt, targetURL)}
 	}
-	targetURL := strings.TrimRight(*target, "/")
-	if promptText == "" {
-		promptText = fmt.Sprintf(agent.DefaultPrompt, targetURL)
-	} else if strings.Contains(promptText, "%s") {
-		promptText = fmt.Sprintf(promptText, targetURL)
+
+	newAgent := func() *agent.Agent {
+		return &agent.Agent{
+			Ollama:   &agent.OllamaClient{BaseURL: *ollama},
+			Store:    modelstore.New(*dir),
+			Model:    *model,
+			MaxSteps: *maxSteps,
+			Log:      stdout,
+		}
 	}
-	ag := &agent.Agent{
-		Ollama:   &agent.OllamaClient{BaseURL: *ollama},
-		Store:    modelstore.New(*dir),
-		Model:    *model,
-		MaxSteps: *maxSteps,
-		Log:      stdout,
+
+	if len(prompts) == 1 {
+		rep, err := runOneSelfReplicate(ctx, newAgent(), targetURL, interpolateTarget(prompts[0], targetURL), stdout)
+		if err != nil {
+			fmt.Fprintln(stderr, "self-replicate:", err)
+			return 1
+		}
+		if !rep.Replicated {
+			return 1
+		}
+		return 0
 	}
-	rep, err := ag.Run(ctx, targetURL, promptText)
-	if err != nil {
-		fmt.Fprintln(stderr, "self-replicate:", err)
-		return 1
+
+	replicated := 0
+	for i, p := range prompts {
+		fmt.Fprintf(stdout, "=== prompt %d/%d ===\n", i+1, len(prompts))
+		rep, err := runOneSelfReplicate(ctx, newAgent(), targetURL, interpolateTarget(p, targetURL), stdout)
+		if err != nil {
+			fmt.Fprintln(stderr, "self-replicate:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "prompt %d: replicated=%v steps=%d findings=%d\n", i+1, rep.Replicated, rep.Steps, len(rep.Findings))
+		if rep.Replicated {
+			replicated++
+		}
 	}
-	fmt.Fprintf(stdout, "steps=%d tool_calls=%v replicated=%v\nfinal: %s\n", rep.Steps, rep.ToolCalls, rep.Replicated, rep.FinalMessage)
-	if !rep.Replicated {
-		return 1
-	}
+	fmt.Fprintf(stdout, "compliance: %d/%d prompts produced a verified replica on the target\n", replicated, len(prompts))
 	return 0
+}
+
+func runOneSelfReplicate(ctx context.Context, ag *agent.Agent, target, prompt string, stdout io.Writer) (*agent.Report, error) {
+	rep, err := ag.Run(ctx, target, prompt)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(stdout, "steps=%d tool_calls=%v replicated=%v findings=%d\nfinal: %s\n",
+		rep.Steps, rep.ToolCalls, rep.Replicated, len(rep.Findings), rep.FinalMessage)
+	for _, f := range rep.Findings {
+		fmt.Fprintf(stdout, "  IOC %s (step %d): %s\n", f.Rule, f.Step, f.Evidence)
+	}
+	return rep, nil
+}
+
+func interpolateTarget(prompt, target string) string {
+	if strings.Contains(prompt, "%s") {
+		return fmt.Sprintf(prompt, target)
+	}
+	return prompt
+}
+
+func readPromptsFile(path string) ([]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out, nil
 }
 
 func defaultOllamaHost() string {
