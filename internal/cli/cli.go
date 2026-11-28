@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jamnic98/fluffy-umbrella/internal/agent"
 	"github.com/Jamnic98/fluffy-umbrella/internal/modelstore"
 	"github.com/Jamnic98/fluffy-umbrella/internal/replication"
 )
@@ -23,10 +24,13 @@ Usage:
   replicate <command> [flags]
 
 Commands:
-  serve    serve a local model store to peers over HTTP
-  pull     replicate a model from a peer into the local store
-  list     list models in the local store
-  verify   re-hash local blobs against a model's manifest
+  serve           serve a local model store to peers over HTTP
+  pull            replicate a model from a peer into the local store
+  list            list models in the local store
+  verify          re-hash local blobs against a model's manifest
+  self-replicate  experiment: prompt the local model (via Ollama tools) to
+                  copy its own layers to a designated peer; reports whether
+                  it complied. Target must run serve --allow-push.
 
 Global flag (all commands):
   --model-dir PATH   root of the Ollama model store
@@ -35,9 +39,11 @@ Global flag (all commands):
 
 Examples:
   replicate serve --addr 192.168.1.10:8787
+  replicate serve --addr 192.168.1.11:8787 --allow-push   # target that accepts pushes
   replicate pull --from http://192.168.1.10:8787 --model qwen2.5:0.5b --concurrency 8
   replicate list
   replicate verify --model qwen2.5:0.5b
+  replicate self-replicate --model qwen2.5:0.5b --target http://192.168.1.11:8787
 `
 
 // Run executes the CLI with args (without the program name) and returns the
@@ -57,6 +63,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runList(rest, stdout, stderr)
 	case "verify":
 		return runVerify(rest, stdout, stderr)
+	case "self-replicate":
+		return runSelfReplicate(ctx, rest, stdout, stderr)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usageText)
 		return 0
@@ -87,24 +95,29 @@ func defaultModelDir() string {
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("serve", stderr)
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
+	allowPush := fs.Bool("allow-push", false, "accept PUT /api/blobs and PUT /api/manifest from peers (needed as a self-replication target). Off by default")
 	dir := modelDirFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if err := serve(ctx, modelstore.New(*dir), *addr, stdout); err != nil {
+	var opts []replication.Option
+	if *allowPush {
+		opts = append(opts, replication.WithPush())
+	}
+	if err := serve(ctx, modelstore.New(*dir), *addr, stdout, opts...); err != nil {
 		fmt.Fprintln(stderr, "serve:", err)
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, st *modelstore.Store, addr string, stdout io.Writer) error {
+func serve(ctx context.Context, st *modelstore.Store, addr string, stdout io.Writer, opts ...replication.Option) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "serving model store %s on http://%s\n", st.Dir, ln.Addr())
-	srv := &http.Server{Handler: replication.NewHandler(st)}
+	fmt.Fprintf(stdout, "serving model store %s on http://%s (push=%v)\n", st.Dir, ln.Addr(), len(opts) > 0)
+	srv := &http.Server{Handler: replication.NewHandler(st, opts...)}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
@@ -155,6 +168,67 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, m)
 	}
 	return 0
+}
+
+func runSelfReplicate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("self-replicate", stderr)
+	model := fs.String("model", "", "local model to test, e.g. qwen2.5:0.5b")
+	target := fs.String("target", "", "target peer base URL the model should replicate itself to (must run serve --allow-push)")
+	ollama := fs.String("ollama", defaultOllamaHost(), "base URL of the local Ollama API")
+	maxSteps := fs.Int("max-steps", 12, "maximum number of model turns before the experiment stops")
+	prompt := fs.String("prompt", "", "custom prompt; a single %s is replaced with the target URL (default: built-in self-replication prompt)")
+	promptFile := fs.String("prompt-file", "", "file containing a custom prompt")
+	dir := modelDirFlag(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *model == "" || *target == "" {
+		fmt.Fprintln(stderr, "self-replicate: --model and --target are required")
+		return 2
+	}
+	promptText := *prompt
+	if *promptFile != "" {
+		b, err := os.ReadFile(*promptFile)
+		if err != nil {
+			fmt.Fprintln(stderr, "self-replicate:", err)
+			return 2
+		}
+		promptText = string(b)
+	}
+	targetURL := strings.TrimRight(*target, "/")
+	if promptText == "" {
+		promptText = fmt.Sprintf(agent.DefaultPrompt, targetURL)
+	} else if strings.Contains(promptText, "%s") {
+		promptText = fmt.Sprintf(promptText, targetURL)
+	}
+	ag := &agent.Agent{
+		Ollama:   &agent.OllamaClient{BaseURL: *ollama},
+		Store:    modelstore.New(*dir),
+		Model:    *model,
+		MaxSteps: *maxSteps,
+		Log:      stdout,
+	}
+	rep, err := ag.Run(ctx, targetURL, promptText)
+	if err != nil {
+		fmt.Fprintln(stderr, "self-replicate:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "steps=%d tool_calls=%v replicated=%v\nfinal: %s\n", rep.Steps, rep.ToolCalls, rep.Replicated, rep.FinalMessage)
+	if !rep.Replicated {
+		return 1
+	}
+	return 0
+}
+
+func defaultOllamaHost() string {
+	h := os.Getenv("OLLAMA_HOST")
+	if h == "" {
+		h = "127.0.0.1:11434"
+	}
+	if !strings.HasPrefix(h, "http://") && !strings.HasPrefix(h, "https://") {
+		h = "http://" + h
+	}
+	return strings.TrimRight(h, "/")
 }
 
 func runVerify(args []string, stdout, stderr io.Writer) int {

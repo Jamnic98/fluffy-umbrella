@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +71,7 @@ func (c *Client) Pull(ctx context.Context, st *modelstore.Store, model string, c
 		concurrency = 1
 	}
 	start := time.Now()
-	man, raw, err := c.fetchManifest(ctx, model)
+	man, raw, err := c.FetchManifest(ctx, model)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +127,9 @@ func (c *Client) Pull(ctx context.Context, st *modelstore.Store, model string, c
 	}, nil
 }
 
-func (c *Client) fetchManifest(ctx context.Context, model string) (*modelstore.Manifest, []byte, error) {
+// FetchManifest downloads the raw manifest for model from the peer and
+// parses it.
+func (c *Client) FetchManifest(ctx context.Context, model string) (*modelstore.Manifest, []byte, error) {
 	u := c.BaseURL + "/api/manifest?model=" + url.QueryEscape(model)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -152,6 +155,62 @@ func (c *Client) fetchManifest(ctx context.Context, model string) (*modelstore.M
 		return nil, nil, fmt.Errorf("parsing manifest for %q: %w", model, err)
 	}
 	return &m, body, nil
+}
+
+// PushBlob uploads r as blob digest to the peer. The peer must be running
+// with push enabled (see WithPush); the content is digest-verified there
+// before it is committed.
+func (c *Client) PushBlob(ctx context.Context, digest string, r io.Reader) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.BaseURL+"/api/blobs/"+digest, r)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("pushing %s: %w", digest, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("pushing %s: %s: %s", digest, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// PushManifest uploads raw as the manifest for model to the peer.
+func (c *Client) PushManifest(ctx context.Context, model string, raw []byte) error {
+	u := c.BaseURL + "/api/manifest?model=" + url.QueryEscape(model)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("pushing manifest for %q: %w", model, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("pushing manifest for %q: %s: %s", model, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+// CheckBlob verifies that the peer's copy of digest matches its sha256.
+func (c *Client) CheckBlob(ctx context.Context, digest string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/blobs/"+digest, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET blob %s: %s", digest, resp.Status)
+	}
+	return modelstore.VerifyBlob(digest, resp.Body)
 }
 
 func (c *Client) pullBlob(ctx context.Context, st *modelstore.Store, d modelstore.Descriptor, total *atomic.Int64) error {
